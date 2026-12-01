@@ -1,10 +1,14 @@
 /* 本地知识库检索：事实锁定层。
-   检索打分算法原样保留（关键词长度累加），只把「返回一条」改为「返回按分数排序的前三条」。
+   打分规则仍是「命中词长度累加」，但索引词从 keywords 扩到 keywords + aliases，
+   这样「工资/薪酬/待遇」「瞎编/瞎说」这些同义词才真正参与检索。
    search() 返回 [{ id, category, answer, score }]，空数组表示没找到。
-   对外暴露 rebuild() / search() / fallbackAnswer()，便于后续升级检索层。 */
+   另外记住上一轮命中（rememberHits / resolveFollowUp），让「刚才那个」有据可依，
+   不再靠把两句话拼起来硬猜。
+   对外暴露 rebuild() / search() / rememberHits() / resolveFollowUp() / fallbackAnswer()。 */
 import { ID } from "./profile.js";
 
 let index = [];
+let lastHits = [];
 
 function normalizeText(text) {
   return String(text || "")
@@ -14,16 +18,23 @@ function normalizeText(text) {
 
 export function rebuild(knowledge) {
   index = (knowledge || []).map(function (entry) {
+    // keywords 是主词，aliases 是同义词。以前只用 keywords，同义词等于白填。
+    const terms = [];
+    const seen = new Set();
+    (entry.keywords || []).concat(entry.aliases || []).forEach(function (raw) {
+      const term = normalizeText(raw);
+      if (!term || seen.has(term)) return;
+      seen.add(term);
+      terms.push(term);
+    });
     return {
       id: entry.id || "",
       category: entry.category || "",
       answer: entry.answer,
-      keywords: (entry.keywords || [])
-        .map(normalizeText)
-        .filter(Boolean)
-        .sort(function (a, b) { return b.length - a.length; })
+      keywords: terms.sort(function (a, b) { return b.length - a.length; })
     };
   });
+  lastHits = [];
 }
 
 /* 返回命中列表：分数降序，最多 top 条。阈值 2 与打分规则都不变。 */
@@ -49,6 +60,27 @@ export function search(question, top) {
 
   hits.sort(function (a, b) { return b.score - a.score; });
   return hits.slice(0, limit);
+}
+
+/* 记住本轮命中，供下一轮指代使用。只存前三条。 */
+export function rememberHits(hits) {
+  lastHits = (hits || []).slice(0, 3).map(function (hit) {
+    return { id: hit.id, category: hit.category, answer: hit.answer, score: hit.score };
+  });
+}
+
+/* 多轮指代：把「第二个」「刚才那个」「展开说说」解析成上一轮的具体条目。
+   不再把上一句和这一句拼起来重搜——那只是碰巧对，遇到「第二个」必然错。 */
+export function resolveFollowUp(question) {
+  const q = String(question || "");
+  if (!lastHits.length) return [];
+  if (/第二个|第2个/.test(q)) return lastHits.slice(1, 2);
+  if (/第三个|第3个/.test(q)) return lastHits.slice(2, 3);
+  if (/第[一1]个/.test(q)) return lastHits.slice(0, 1);
+  if (/刚才|刚刚|上面|之前|那个|这个|它|展开|详细说|再说|继续/.test(q)) {
+    return lastHits.slice(0, 1);
+  }
+  return [];
 }
 
 export function fallbackAnswer() {

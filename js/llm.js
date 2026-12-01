@@ -4,7 +4,7 @@ import { CONFIG } from "./config.js";
 import { $, sleep } from "./dom.js";
 import { ID } from "./profile.js";
 import { chatHistory } from "./state.js";
-import { search, fallbackAnswer } from "./knowledge.js";
+import { search, rememberHits, resolveFollowUp, fallbackAnswer } from "./knowledge.js";
 
 let proxyAvailable = false;
 
@@ -178,34 +178,23 @@ async function askRewrite(hits) {
   }
 }
 
-const FOLLOW_UP_RE = /第二个|第[一二三四五]个|刚才|刚刚|上面|之前|那个|这个项目|展开|详细说|还有/;
-
-function previousUserQuestion(currentQuestion) {
-  for (let i = chatHistory.length - 1; i >= 0; i -= 1) {
-    const item = chatHistory[i];
-    if (item.role === "user" && item.content !== currentQuestion) return item.content;
-  }
-  return "";
-}
+/* 判断是不是指代类追问，决定是否查上一轮命中。chatHistory 仍传给模型用于理解语境，
+   但事实来源只认本地检索（可能来自上一轮命中），不让模型凭对话历史编。 */
+const FOLLOW_UP_RE = /第二个|第[一二三四五]个|刚才|刚刚|上面|之前|那个|这个|展开|详细说|再说|继续/;
 
 async function generateAnswer(question) {
   const mode = resolveLLMMode();
 
-  // 纯本地模式：只显示第一条原文，行为与 L0 一致，不触发任何网络请求
+  // 第一步：本轮检索 + 多轮指代。指准时直接用上一轮命中的条目，不再拼句子重搜。
+  let hits = search(question);
+  const followUpHits = FOLLOW_UP_RE.test(question) ? resolveFollowUp(question) : [];
+  if (followUpHits.length) hits = followUpHits;
+  rememberHits(hits);
+
+  // 纯本地模式：只显示第一条原文，不触发任何网络请求
   if (mode === "local") {
     await sleep(480);
-    const hits = search(question);
     return { text: hits.length ? hits[0].answer : fallbackAnswer(), mode: mode, degraded: false };
-  }
-
-  // 第一步：本地检索锁定事实（最多三条）
-  let hits = search(question);
-
-  // 追问兜底：把上一条用户问题和当前问题拼起来再检索一次；
-  // 只有本地能召回事实时才继续，仍然不放开模型自由发挥。
-  if (!hits.length && FOLLOW_UP_RE.test(question)) {
-    const previous = previousUserQuestion(question);
-    if (previous) hits = search(previous + " " + question);
   }
 
   // 本地没有事实：不调模型，直接拒绝编造
